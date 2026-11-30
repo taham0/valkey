@@ -531,24 +531,27 @@ static void handleMalformedReply(valkeyContext *ctx, FuzzerCommand *cmd) {
     sdsfree(cmd_str);
 }
 
-static void handleCommandTimeout(FuzzerCommand *cmd, time_t start_time) {
+/* cmd is command pos of depth in its pipeline (1 of 1 if not pipelined) */
+static void handleCommandTimeout(FuzzerCommand *cmd, time_t start_time, int pos, int depth) {
     /* Timeout error */
     time_t current_time = time(NULL);
     double elapsed_time = difftime(current_time, start_time);
 
-    logMessage(LOG_ERROR, "[Thread %d] TIMEOUT: Command timed out after %.1f seconds (max %d seconds) - Command: ",
-               thread_id, elapsed_time, COMMAND_TIMEOUT_SEC);
-    logMessage(LOG_ERROR, "Command: %s", printCommand(cmd));
+    /* One line, so that a grep for TIMEOUT: also gets the command */
+    char where[96] = "";
+    if (depth > 1) snprintf(where, sizeof(where), " as %d of %d in a pipeline; an earlier one may be the cause", pos, depth);
+    logMessage(LOG_ERROR, "[Thread %d] TIMEOUT: Command timed out after %.1f seconds (max %d seconds)%s - Command: %s",
+               thread_id, elapsed_time, COMMAND_TIMEOUT_SEC, where, printCommand(cmd));
     logMessage(LOG_ERROR, "[Thread %d] ABORTING THREAD due to timeout (pthread_id: %lu)",
                thread_id, (unsigned long)pthread_self());
 }
 
 /* Helper function to handle command errors and update counters */
-static CommandResult handleCommandError(valkeyContext *ctx, FuzzerCommand *cmd, time_t start_time) {
+static CommandResult handleCommandError(valkeyContext *ctx, FuzzerCommand *cmd, time_t start_time, int pos, int depth) {
     CommandResult result = CMD_ERROR;
 
     if (ctx->err == VALKEY_ERR_IO && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-        handleCommandTimeout(cmd, start_time);
+        handleCommandTimeout(cmd, start_time, pos, depth);
         result = CMD_TIMEOUT;
     } else if (isServerDisconnected(ctx)) {
         /* Connection closed */
@@ -663,11 +666,7 @@ static CommandResult sendBatchAndGetReplies(valkeyContext *ctx, int max_depth, i
         void *r = NULL;
         if (valkeyGetReply(ctx, &r) != VALKEY_OK || r == NULL) {
             /* The replies still to come are lost with the connection */
-            ret = handleCommandError(ctx, cmds[i], start_time);
-            if (ret == CMD_TIMEOUT && n > 1) {
-                logMessage(LOG_ERROR, "[Thread %d] The timed-out command was %d of %d in a pipeline; an earlier one may be the cause",
-                           thread_id, i + 1, n);
-            }
+            ret = handleCommandError(ctx, cmds[i], start_time, i + 1, n);
             break;
         }
         valkeyReply *reply = r;
