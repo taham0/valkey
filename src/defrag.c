@@ -1045,6 +1045,8 @@ static void endDefragCycle(bool normal_termination) {
     }
     defrag_later_cursor = 0;
 
+    /* The last serverCron() sample of the allocator can predate this cycle's work. */
+    allocatorDefragRefreshStats();
     size_t frag_bytes;
     float frag_pct = getAllocatorFragmentation(&frag_bytes);
     serverLog(LL_VERBOSE, "Active defrag done in %dms, reallocated=%d, frag=%.0f%%, frag_bytes=%zu",
@@ -1209,7 +1211,11 @@ static long long activeDefragTimeProc(struct aeEventLoop *eventLoop, long long i
  * after the long operation completes. */
 void defragWhileBlocked(void) {
     // This is called infrequently, while timers are not active.  We might need to start defrag.
-    if (!defragIsRunning()) monitorActiveDefrag();
+    if (!defragIsRunning()) {
+        /* serverCron() doesn't sample the allocator while we are blocked. */
+        if (server.active_defrag_enabled) allocatorDefragRefreshStats();
+        monitorActiveDefrag();
+    }
 
     if (!defragIsRunning()) return;
 
