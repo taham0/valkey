@@ -311,14 +311,14 @@ int allocatorDefragInit(void) {
 }
 
 /* Total size of consumed memory in unused regs in small bins (AKA external fragmentation).
- * The function will refresh the epoch.
+ * It reads the stats of the last epoch refresh, so the caller refreshes them first, as
+ * zmalloc_get_allocator_info() does.
  *
  * return total fragmentation bytes
  */
 unsigned long allocatorDefragGetFragSmallbins(void) {
     assert(defrag_supported);
     unsigned long frag = 0;
-    jeRefreshStats(&je_cb);
     for (unsigned j = 0; j < je_cb.nbins; j++) {
         jeBinInfo *bin_info = &je_cb.bin_info[j];
         jemallocBinUsageData *bin_usage = &je_usage_info[j];
@@ -415,11 +415,17 @@ int allocatorShouldDefrag(void *ptr) {
  * jemalloc, and skip ones the jemalloc keeps as spare. Since we use this
  * fragmentation ratio in order to decide if a defrag action should be taken
  * or not, a false detection can cause the defragmenter to waste a lot of CPU
- * without the possibility of getting any results. */
+ * without the possibility of getting any results.
+ *
+ * It uses the allocator stats that cronUpdateMemoryStats() samples, because refreshing
+ * them visits every arena, which can take a millisecond or more when many threads have
+ * their own arena. Callers outside serverCron() take a new sample first with
+ * allocatorDefragRefreshStats(). */
 float getAllocatorFragmentation(size_t *out_frag_bytes) {
-    size_t resident, active, allocated, frag_smallbins_bytes;
-    zmalloc_get_allocator_info(&allocated, &active, &resident, NULL, NULL);
-    frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
+    size_t resident = server.cron_malloc_stats.allocator_resident;
+    size_t active = server.cron_malloc_stats.allocator_active;
+    size_t allocated = server.cron_malloc_stats.allocator_allocated;
+    size_t frag_smallbins_bytes = server.cron_malloc_stats.allocator_frag_smallbins_bytes;
     /* Calculate the fragmentation ratio as the proportion of wasted memory in small
      * bins (which are defraggable) relative to the total allocated memory (including large bins).
      * This is because otherwise, if most of the memory usage is large bins, we may show high percentage,
@@ -431,6 +437,16 @@ float getAllocatorFragmentation(size_t *out_frag_bytes) {
     serverLog(LL_DEBUG, "allocated=%zu, active=%zu, resident=%zu, frag=%.2f%% (%.2f%% rss), frag_bytes=%zu (%zu rss)",
               allocated, active, resident, frag_pct, rss_pct, frag_smallbins_bytes, rss_bytes);
     return frag_pct;
+}
+
+/* Take a new sample of the allocator stats in server.cron_malloc_stats, the same way
+ * cronUpdateMemoryStats() does. */
+void allocatorDefragRefreshStats(void) {
+    zmalloc_get_allocator_info(&server.cron_malloc_stats.allocator_allocated,
+                               &server.cron_malloc_stats.allocator_active,
+                               &server.cron_malloc_stats.allocator_resident, NULL,
+                               &server.cron_malloc_stats.allocator_muzzy);
+    server.cron_malloc_stats.allocator_frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
 }
 
 #elif defined(DEBUG_FORCE_DEFRAG)
@@ -459,6 +475,9 @@ float getAllocatorFragmentation(size_t *out_frag_bytes) {
     return server.active_defrag_threshold_upper;
 }
 
+void allocatorDefragRefreshStats(void) {
+}
+
 #else
 int allocatorDefragInit(void) {
     return -1;
@@ -483,5 +502,8 @@ int allocatorShouldDefrag(void *ptr) {
 float getAllocatorFragmentation(size_t *out_frag_bytes) {
     UNUSED(out_frag_bytes);
     return 0;
+}
+
+void allocatorDefragRefreshStats(void) {
 }
 #endif
