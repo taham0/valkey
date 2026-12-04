@@ -98,6 +98,9 @@ struct DefragContext {
     long long timeproc_id;      // Eventloop ID of the timerproc (or AE_DELETED_EVENT_ID)
     monotime timeproc_end_time; // Ending time of previous timerproc execution
     long timeproc_overage_us;   // A correction value if over target CPU percent
+
+    monotime end_cycle;        // End of the last cycle, while it waits for allocator stats sampled after it
+    long long end_defrag_hits; // server.stat_active_defrag_hits captured at end_cycle
 };
 static struct DefragContext defrag;
 
@@ -1045,17 +1048,13 @@ static void endDefragCycle(bool normal_termination) {
     }
     defrag_later_cursor = 0;
 
-    /* The last cron sample can predate this cycle's work. */
-    sampleAllocatorStats();
-    size_t frag_bytes;
-    float frag_pct = getAllocatorFragmentation(&frag_bytes);
-    serverLog(LL_VERBOSE, "Active defrag done in %dms, reallocated=%d, frag=%.0f%%, frag_bytes=%zu",
-              (int)elapsedMs(defrag.start_cycle), (int)(server.stat_active_defrag_hits - defrag.start_defrag_hits),
-              frag_pct, frag_bytes);
-
     server.stat_total_active_defrag_time += elapsedUs(server.stat_last_active_defrag_time);
     server.stat_last_active_defrag_time = 0;
-    server.active_defrag_cpu_percent = 0;
+
+    /* The last allocator sample can predate this cycle's work, so finishDefragCycle() waits for a
+     * newer one. Until then active_defrag_running keeps the cycle's CPU percent. */
+    defrag.end_cycle = getMonotonicUs();
+    defrag.end_defrag_hits = server.stat_active_defrag_hits;
 
     /* Immediately check to see if we should start another defrag cycle. */
     monitorActiveDefrag();
@@ -1307,7 +1306,24 @@ static void updateDefragCpuPercent(void) {
 }
 
 
+/* Log the cycle that ended at defrag.end_cycle once the allocator stats were sampled after it.
+ * Returns false while waiting for that sample, so no decision is made on older stats. */
+static bool finishDefragCycle(void) {
+    if (sampleAllocatorStats() < defrag.end_cycle) return false;
+    size_t frag_bytes;
+    float frag_pct = getAllocatorFragmentation(&frag_bytes);
+    serverLog(LL_VERBOSE, "Active defrag done in %dms, reallocated=%d, frag=%.0f%%, frag_bytes=%zu",
+              (int)((defrag.end_cycle - defrag.start_cycle) / 1000),
+              (int)(defrag.end_defrag_hits - defrag.start_defrag_hits), frag_pct, frag_bytes);
+    defrag.end_cycle = 0;
+    server.active_defrag_cpu_percent = 0;
+    return true;
+}
+
+
 void monitorActiveDefrag(void) {
+    if (defrag.end_cycle && !finishDefragCycle()) return;
+
     if (!server.active_defrag_enabled) return;
 
     /* Defrag gets paused while a child process is active.  So there's no point in starting a new
