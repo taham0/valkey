@@ -1544,6 +1544,32 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
     *total_memory += mem_info.used_memory;
 }
 
+/* Sample the allocator stats into server.cron_malloc_stats. With jemalloc this merges the
+ * stats of every arena, so it is slow when many threads have their own arena. */
+void sampleAllocatorStats(void) {
+    /* The fragmentation ratio it'll show is potentially more accurate
+     * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
+     * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
+    zmalloc_get_allocator_info(
+        &server.cron_malloc_stats.allocator_allocated, &server.cron_malloc_stats.allocator_active,
+        &server.cron_malloc_stats.allocator_resident, NULL, &server.cron_malloc_stats.allocator_muzzy);
+    server.cron_malloc_stats.allocator_frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
+    /* in case the allocator isn't providing these stats, fake them so that
+     * fragmentation info still shows some (inaccurate metrics) */
+    if (!server.cron_malloc_stats.allocator_resident) {
+        /* LUA memory isn't part of zmalloc_used, but it is part of the process RSS,
+         * so we must deduct it in order to be able to calculate correct
+         * "allocator fragmentation" ratio */
+        size_t engines_memory = 0;
+        scriptingEngineManagerForEachEngine(sumEngineUsedMemory, &engines_memory);
+        server.cron_malloc_stats.allocator_resident = server.cron_malloc_stats.process_rss - engines_memory;
+    }
+    if (!server.cron_malloc_stats.allocator_active)
+        server.cron_malloc_stats.allocator_active = server.cron_malloc_stats.allocator_resident;
+    if (!server.cron_malloc_stats.allocator_allocated)
+        server.cron_malloc_stats.allocator_allocated = server.cron_malloc_stats.zmalloc_used;
+}
+
 /* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
 void cronUpdateMemoryStats(void) {
     /* Record the max memory used since the server was started. */
@@ -1555,28 +1581,7 @@ void cronUpdateMemoryStats(void) {
          * the frag ratio calculate may be off (ratio of two samples at different times) */
         server.cron_malloc_stats.process_rss = zmalloc_get_rss();
         server.cron_malloc_stats.zmalloc_used = zmalloc_used_memory();
-        /* Sampling the allocator info can be slow too.
-         * The fragmentation ratio it'll show is potentially more accurate
-         * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
-         * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
-        zmalloc_get_allocator_info(
-            &server.cron_malloc_stats.allocator_allocated, &server.cron_malloc_stats.allocator_active,
-            &server.cron_malloc_stats.allocator_resident, NULL, &server.cron_malloc_stats.allocator_muzzy);
-        server.cron_malloc_stats.allocator_frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
-        /* in case the allocator isn't providing these stats, fake them so that
-         * fragmentation info still shows some (inaccurate metrics) */
-        if (!server.cron_malloc_stats.allocator_resident) {
-            /* LUA memory isn't part of zmalloc_used, but it is part of the process RSS,
-             * so we must deduct it in order to be able to calculate correct
-             * "allocator fragmentation" ratio */
-            size_t engines_memory = 0;
-            scriptingEngineManagerForEachEngine(sumEngineUsedMemory, &engines_memory);
-            server.cron_malloc_stats.allocator_resident = server.cron_malloc_stats.process_rss - engines_memory;
-        }
-        if (!server.cron_malloc_stats.allocator_active)
-            server.cron_malloc_stats.allocator_active = server.cron_malloc_stats.allocator_resident;
-        if (!server.cron_malloc_stats.allocator_allocated)
-            server.cron_malloc_stats.allocator_allocated = server.cron_malloc_stats.zmalloc_used;
+        sampleAllocatorStats();
     }
 }
 
@@ -1881,13 +1886,13 @@ void whileBlockedCron(void) {
     mstime_t latency;
     latencyStartMonitor(latency);
 
+    /* Update memory stats during loading (excluding blocked scripts), before defrag reads them. */
+    if (server.loading) cronUpdateMemoryStats();
+
     defragWhileBlocked();
 
     /* serverCron() doesn't run while blocked, so refresh the cached daylight-saving info here. */
     updateCachedTime(1);
-
-    /* Update memory stats during loading (excluding blocked scripts) */
-    if (server.loading) cronUpdateMemoryStats();
 
     latencyEndMonitor(latency);
     latencyAddSampleIfNeeded("while-blocked-cron", latency);
