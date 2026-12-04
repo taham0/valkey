@@ -807,6 +807,23 @@ run_solo {defrag} {
         }
     }
 
+    proc test_stats_refresh_rate {type} {
+        test "Active defrag check doesn't refresh the allocator stats on every tick: $type" {
+            # Each jemalloc stats refresh walks every arena. The cron refreshes them every 100 ms,
+            # and the defrag check, which runs on every tick, reuses that sample.
+            r config set hz 100
+            r config set active-defrag-ignore-bytes 1gb
+            r config set activedefrag yes
+            set before [r debug mallctl epoch]
+            after 1000
+            set refreshes [expr {[r debug mallctl epoch] - $before}]
+            r config set activedefrag no
+            r config set hz 10
+            # About 10, where refreshing on every tick made over 200.
+            assert_lessthan $refreshes 40
+        }
+    }
+
     set standalone_tags [list defrag external:skip standalone]
     set cluster_tags [list defrag external:skip cluster]
     set aof_overrides [list appendonly yes auto-aof-rewrite-percentage 0 save "" lazyfree-lazy-user-del no]
@@ -825,6 +842,7 @@ run_solo {defrag} {
     lappend tests [list test_pubsub_pending_reply standalone $std_overrides]
     lappend tests [list test_tracking_table standalone $std_overrides]
     lappend tests [list test_defrag_later_type_change standalone $std_overrides]
+    lappend tests [list test_stats_refresh_rate standalone $std_overrides]
 
     lappend tests [list test_main_dictionary cluster $std_overrides]
     lappend tests [list test_eval_scripts cluster $std_overrides]

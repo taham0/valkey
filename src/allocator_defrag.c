@@ -311,14 +311,13 @@ int allocatorDefragInit(void) {
 }
 
 /* Total size of consumed memory in unused regs in small bins (AKA external fragmentation).
- * The function will refresh the epoch.
+ * It reads the stats of the last epoch refresh, so callers refresh them first.
  *
  * return total fragmentation bytes
  */
 unsigned long allocatorDefragGetFragSmallbins(void) {
     assert(defrag_supported);
     unsigned long frag = 0;
-    jeRefreshStats(&je_cb);
     for (unsigned j = 0; j < je_cb.nbins; j++) {
         jeBinInfo *bin_info = &je_cb.bin_info[j];
         jemallocBinUsageData *bin_usage = &je_usage_info[j];
@@ -415,11 +414,14 @@ int allocatorShouldDefrag(void *ptr) {
  * jemalloc, and skip ones the jemalloc keeps as spare. Since we use this
  * fragmentation ratio in order to decide if a defrag action should be taken
  * or not, a false detection can cause the defragmenter to waste a lot of CPU
- * without the possibility of getting any results. */
+ * without the possibility of getting any results.
+ * It uses the sample in server.cron_malloc_stats, because a new one merges the stats of
+ * every arena, which takes milliseconds when many threads have their own arena. */
 float getAllocatorFragmentation(size_t *out_frag_bytes) {
-    size_t resident, active, allocated, frag_smallbins_bytes;
-    zmalloc_get_allocator_info(&allocated, &active, &resident, NULL, NULL);
-    frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
+    size_t resident = server.cron_malloc_stats.allocator_resident;
+    size_t active = server.cron_malloc_stats.allocator_active;
+    size_t allocated = server.cron_malloc_stats.allocator_allocated;
+    size_t frag_smallbins_bytes = server.cron_malloc_stats.allocator_frag_smallbins_bytes;
     /* Calculate the fragmentation ratio as the proportion of wasted memory in small
      * bins (which are defraggable) relative to the total allocated memory (including large bins).
      * This is because otherwise, if most of the memory usage is large bins, we may show high percentage,
