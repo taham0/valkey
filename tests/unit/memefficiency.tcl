@@ -817,10 +817,18 @@ run_solo {defrag} {
             set before [r debug mallctl epoch]
             after 1000
             set refreshes [expr {[r debug mallctl epoch] - $before}]
-            r config set activedefrag no
-            r config set hz 10
             # About 10, where refreshing on every tick made over 200.
             assert_lessthan $refreshes 40
+
+            # The dedicated thread keeps sampling at about 10 Hz even when serverCron runs once a second.
+            r config set hz 1
+            set before [r debug mallctl epoch]
+            after 1000
+            set refreshes [expr {[r debug mallctl epoch] - $before}]
+            assert_morethan $refreshes 3
+
+            r config set activedefrag no
+            r config set hz 10
         }
     }
 

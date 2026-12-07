@@ -462,6 +462,10 @@ static bool stats_thread_running = false; /* Main thread only. */
 static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static allocatorStatsSample *stats_latest = NULL; /* Last published sample. After start-up only the stats thread writes it, under stats_mutex. */
 
+static void allocatorStatsPostforkChild(void) {
+    stats_thread_running = false;
+}
+
 static allocatorStatsSample *createStatsSample(void) {
     return zcalloc(sizeof(allocatorStatsSample) + je_cb.nbins * sizeof(jemallocBinUsageData));
 }
@@ -503,6 +507,13 @@ void allocatorStatsStart(void) {
     stats_latest = createStatsSample();
     takeStatsSample(stats_latest);
 
+    int err = pthread_atfork(NULL, NULL, allocatorStatsPostforkChild);
+    if (err) {
+        serverLog(LL_WARNING, "Can't register the allocator stats fork handler, sampling on the main thread: %s",
+                  strerror(err));
+        return;
+    }
+
     pthread_t thread_id;
     pthread_attr_t attr;
     int pthread_rc;
@@ -520,7 +531,7 @@ void allocatorStatsStart(void) {
 /* Copy the thread's latest sample into server.cron_malloc_stats and the bin usage allocatorShouldDefrag() reads.
  * Returns when that sample started, or 0 without the thread, as in a forked child. Callers hold the GIL. */
 monotime allocatorStatsUpdate(void) {
-    if (!stats_thread_running || server.in_fork_child) return 0;
+    if (server.crashed || !stats_thread_running || server.in_fork_child) return 0;
     pthread_mutex_lock(&stats_mutex);
     server.cron_malloc_stats.allocator_allocated = stats_latest->allocated;
     server.cron_malloc_stats.allocator_active = stats_latest->active;
