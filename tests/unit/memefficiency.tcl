@@ -809,7 +809,7 @@ run_solo {defrag} {
 
     proc test_stats_refresh_rate {type} {
         test "Active defrag check doesn't refresh the allocator stats on every tick: $type" {
-            # Each jemalloc stats refresh walks every arena. The cron refreshes them every 100 ms,
+            # Each jemalloc stats refresh walks every arena. They are refreshed every 100 ms,
             # and the defrag check, which runs on every tick, reuses that sample.
             r config set hz 100
             r config set active-defrag-ignore-bytes 1gb

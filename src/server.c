@@ -1545,8 +1545,12 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
 }
 
 /* Sample the allocator stats into server.cron_malloc_stats. With jemalloc this merges the
- * stats of every arena, so it is slow when many threads have their own arena. */
-void sampleAllocatorStats(void) {
+ * stats of every arena, so it is slow when many threads have their own arena. Returns when it was taken. */
+monotime sampleAllocatorStats(void) {
+    /* The stats thread samples them, if it runs. */
+    monotime start = allocatorStatsUpdate();
+    if (start) return start;
+
     /* The fragmentation ratio it'll show is potentially more accurate
      * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
      * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
@@ -1568,6 +1572,7 @@ void sampleAllocatorStats(void) {
         server.cron_malloc_stats.allocator_active = server.cron_malloc_stats.allocator_resident;
     if (!server.cron_malloc_stats.allocator_allocated)
         server.cron_malloc_stats.allocator_allocated = server.cron_malloc_stats.zmalloc_used;
+    return getMonotonicUs();
 }
 
 /* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
@@ -3457,6 +3462,7 @@ void initListeners(void) {
  * see: https://sourceware.org/bugzilla/show_bug.cgi?id=19329 */
 void InitServerLast(void) {
     bioInit();
+    allocatorStatsStart();
     initIOThreads(1);
     set_jemalloc_bg_thread(server.jemalloc_bg_thread);
 

@@ -1,6 +1,8 @@
 #ifndef __ALLOCATOR_DEFRAG_H
 #define __ALLOCATOR_DEFRAG_H
 
+#include "monotonic.h"
+
 #if defined(USE_JEMALLOC)
 #include <jemalloc/jemalloc.h>
 /* We can enable the server defrag capabilities only if we are using Jemalloc
@@ -20,5 +22,7 @@ __attribute__((malloc)) void *allocatorDefragAlloc(size_t size);
 unsigned long allocatorDefragGetFragSmallbins(void);
 int allocatorShouldDefrag(void *ptr);
 float getAllocatorFragmentation(size_t *out_frag_bytes);
+void allocatorStatsStart(void);
+monotime allocatorStatsUpdate(void);
 
 #endif /* __ALLOCATOR_DEFRAG_H */

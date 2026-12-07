@@ -311,16 +311,15 @@ int allocatorDefragInit(void) {
 }
 
 /* Total size of consumed memory in unused regs in small bins (AKA external fragmentation).
- * It reads the stats of the last epoch refresh, so callers refresh them first.
+ * It reads the usage of every bin from the last epoch refresh into 'usage' (je_cb.nbins entries).
  *
  * return total fragmentation bytes
  */
-unsigned long allocatorDefragGetFragSmallbins(void) {
-    assert(defrag_supported);
+static unsigned long jeGetBinUsage(jemallocBinUsageData *usage) {
     unsigned long frag = 0;
     for (unsigned j = 0; j < je_cb.nbins; j++) {
         jeBinInfo *bin_info = &je_cb.bin_info[j];
-        jemallocBinUsageData *bin_usage = &je_usage_info[j];
+        jemallocBinUsageData *bin_usage = &usage[j];
 
         /* Number of current slabs in the bin */
         jeQueryCtlInterface(&bin_info->info_keys.curr_regs, &bin_usage->curr_regs);
@@ -333,6 +332,12 @@ unsigned long allocatorDefragGetFragSmallbins(void) {
         frag += ((bin_info->nregs * bin_usage->curr_slabs) - bin_usage->curr_regs) * bin_info->reg_size;
     }
     return frag;
+}
+
+/* The same, into the bin usage that allocatorShouldDefrag() reads. Callers refresh the stats first. */
+unsigned long allocatorDefragGetFragSmallbins(void) {
+    assert(defrag_supported);
+    return jeGetBinUsage(je_usage_info);
 }
 
 /* Determines whether defragmentation should be performed on a pointer based on jemalloc information.
@@ -435,6 +440,99 @@ float getAllocatorFragmentation(size_t *out_frag_bytes) {
     return frag_pct;
 }
 
+/* -----------------------------------------------------------------------------
+ * Allocator stats thread
+ * -------------------------------------------------------------------------- */
+
+/* A refresh merges every arena's stats under jemalloc's ctl mutex, which every stats read also takes,
+ * so a dedicated thread refreshes and reads the stats, and the main thread only copies its latest sample. */
+#define STATS_THREAD_PERIOD_US 100000
+
+typedef struct allocatorStatsSample {
+    monotime start; /* When the refresh began. Identifies the sample. */
+    size_t allocated;
+    size_t active;
+    size_t resident;
+    size_t muzzy;
+    unsigned long frag_smallbins_bytes;
+    jemallocBinUsageData bins[]; /* je_cb.nbins entries. */
+} allocatorStatsSample;
+
+static bool stats_thread_running = false; /* Main thread only. */
+static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
+static allocatorStatsSample *stats_latest = NULL; /* Last published sample. After start-up only the stats thread writes it, under stats_mutex. */
+
+static allocatorStatsSample *createStatsSample(void) {
+    return zcalloc(sizeof(allocatorStatsSample) + je_cb.nbins * sizeof(jemallocBinUsageData));
+}
+
+/* Refresh the stats and read the totals and the usage of every bin into 'sample'. */
+static void takeStatsSample(allocatorStatsSample *sample) {
+    sample->start = getMonotonicUs();
+    zmalloc_get_allocator_info(&sample->allocated, &sample->active, &sample->resident, NULL, &sample->muzzy);
+    sample->frag_smallbins_bytes = jeGetBinUsage(sample->bins);
+}
+
+static void *allocatorStatsThreadMain(void *arg) {
+    allocatorStatsSample *sample = arg;
+    valkey_set_thread_title("allocator_stats");
+    /* Like the bio threads: stay off the main thread's CPU and leave SIGALRM to it. */
+    serverSetCpuAffinity(server.bio_cpulist);
+    sigset_t sigset;
+    sigemptyset(&sigset);
+    sigaddset(&sigset, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &sigset, NULL);
+
+    while (1) {
+        usleep(STATS_THREAD_PERIOD_US);
+        takeStatsSample(sample);
+
+        /* Publish the new sample and reuse the previous one for the next refresh. */
+        allocatorStatsSample *prev = stats_latest;
+        pthread_mutex_lock(&stats_mutex);
+        stats_latest = sample;
+        pthread_mutex_unlock(&stats_mutex);
+        sample = prev;
+    }
+    return NULL;
+}
+
+/* Start the stats thread. Without it, the stats are sampled on the main thread. */
+void allocatorStatsStart(void) {
+    /* Take the first sample here, so that there is always one to copy. */
+    stats_latest = createStatsSample();
+    takeStatsSample(stats_latest);
+
+    pthread_t thread_id;
+    pthread_attr_t attr;
+    int pthread_rc;
+    pthread_rc = pthread_attr_init(&attr);
+    serverAssert(pthread_rc == 0); // Can't fail in linux
+    pthread_rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    serverAssert(pthread_rc == 0); // Can't fail in linux
+    pthread_rc = pthread_create(&thread_id, &attr, &allocatorStatsThreadMain, createStatsSample());
+    serverAssert(pthread_rc == 0); // Very unlikely to fail (big issues if we can't start a thread)
+    pthread_rc = pthread_attr_destroy(&attr);
+    serverAssert(pthread_rc == 0); // Can't fail in linux
+    stats_thread_running = true;
+}
+
+/* Copy the thread's latest sample into server.cron_malloc_stats and the bin usage allocatorShouldDefrag() reads.
+ * Returns when that sample started, or 0 without the thread, as in a forked child. Callers hold the GIL. */
+monotime allocatorStatsUpdate(void) {
+    if (!stats_thread_running || server.in_fork_child) return 0;
+    pthread_mutex_lock(&stats_mutex);
+    server.cron_malloc_stats.allocator_allocated = stats_latest->allocated;
+    server.cron_malloc_stats.allocator_active = stats_latest->active;
+    server.cron_malloc_stats.allocator_resident = stats_latest->resident;
+    server.cron_malloc_stats.allocator_muzzy = stats_latest->muzzy;
+    server.cron_malloc_stats.allocator_frag_smallbins_bytes = stats_latest->frag_smallbins_bytes;
+    memcpy(je_usage_info, stats_latest->bins, je_cb.nbins * sizeof(*je_usage_info));
+    monotime start = stats_latest->start;
+    pthread_mutex_unlock(&stats_mutex);
+    return start;
+}
+
 #elif defined(DEBUG_FORCE_DEFRAG)
 int allocatorDefragInit(void) {
     return 0;
@@ -484,6 +582,15 @@ int allocatorShouldDefrag(void *ptr) {
 
 float getAllocatorFragmentation(size_t *out_frag_bytes) {
     UNUSED(out_frag_bytes);
+    return 0;
+}
+#endif
+
+#if !defined(HAVE_DEFRAG) || !defined(USE_JEMALLOC)
+void allocatorStatsStart(void) {
+}
+
+monotime allocatorStatsUpdate(void) {
     return 0;
 }
 #endif
