@@ -1052,9 +1052,6 @@ static void endDefragCycle(bool normal_termination) {
     /* The last allocator sample can predate this cycle's work, so monitorActiveDefrag() waits for a
      * newer one. Until then active_defrag_running keeps the cycle's CPU percent. */
     defrag.end_cycle = getMonotonicUs();
-
-    /* Immediately check to see if we should start another defrag cycle. */
-    monitorActiveDefrag();
 }
 
 
