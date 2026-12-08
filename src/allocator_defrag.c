@@ -473,6 +473,7 @@ static allocatorStatsSample *createStatsSample(void) {
 /* Refresh the stats and read the totals and the usage of every bin into 'sample'. */
 static void takeStatsSample(allocatorStatsSample *sample) {
     sample->start = getMonotonicUs();
+    zmalloc_refresh_allocator_stats();
     zmalloc_get_allocator_info(&sample->allocated, &sample->active, &sample->resident, NULL, &sample->muzzy);
     sample->frag_smallbins_bytes = jeGetBinUsage(sample->bins);
 }

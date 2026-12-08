@@ -809,13 +809,17 @@ size_t zmalloc_get_rss(void) {
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
 
-int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
+/* Update the statistics cached by mallctl. This merges the stats of every arena. */
+void zmalloc_refresh_allocator_stats(void) {
     uint64_t epoch = 1;
+    size_t sz = sizeof(epoch);
+    je_mallctl("epoch", &epoch, &sz, &epoch, sz);
+}
+
+/* Reads the stats from the last zmalloc_refresh_allocator_stats(). */
+int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
     size_t sz;
     *allocated = *resident = *active = 0;
-    /* Update the statistics cached by mallctl. */
-    sz = sizeof(epoch);
-    je_mallctl("epoch", &epoch, &sz, &epoch, sz);
     sz = sizeof(size_t);
     /* Unlike RSS, this does not include RSS from shared libraries and other non
      * heap mappings. */
@@ -855,6 +859,9 @@ void set_jemalloc_bg_thread(int enable) {
 }
 
 #else
+
+void zmalloc_refresh_allocator_stats(void) {
+}
 
 int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
     *allocated = *resident = *active = 0;

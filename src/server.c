@@ -1551,6 +1551,7 @@ monotime sampleAllocatorStats(void) {
     monotime start = allocatorStatsUpdate();
     if (start) return start;
 
+    zmalloc_refresh_allocator_stats();
     /* The fragmentation ratio it'll show is potentially more accurate
      * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
      * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
