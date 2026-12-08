@@ -811,9 +811,17 @@ size_t zmalloc_get_rss(void) {
 
 /* Update the statistics cached by mallctl. This merges the stats of every arena. */
 void zmalloc_refresh_allocator_stats(void) {
+    /* Look up the "epoch" key once. The first call runs on the main thread at start-up,
+     * before the allocator stats thread exists. */
+    static size_t mib[1], miblen = 0;
     uint64_t epoch = 1;
     size_t sz = sizeof(epoch);
-    je_mallctl("epoch", &epoch, &sz, &epoch, sz);
+    if (!miblen) {
+        size_t len = 1;
+        assert(!je_mallctlnametomib("epoch", mib, &len));
+        miblen = len;
+    }
+    je_mallctlbymib(mib, miblen, &epoch, &sz, &epoch, sz);
 }
 
 /* Reads the stats from the last zmalloc_refresh_allocator_stats(). */
