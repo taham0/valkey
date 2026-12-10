@@ -1520,7 +1520,7 @@ void freeMemoryOverheadData(struct serverMemOverhead *mh) {
  * structure pointer should be freed calling freeMemoryOverheadData(). */
 struct serverMemOverhead *getMemoryOverheadData(void) {
     /* INFO and MEMORY report the stats thread's latest allocator sample. */
-    allocatorStatsUpdate();
+    sampleAllocatorStats();
     size_t mem_total = 0;
     size_t mem = 0;
     size_t zmalloc_used = zmalloc_used_memory();
