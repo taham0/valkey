@@ -136,6 +136,7 @@ int zmalloc_increase_used_memory_external(size_t size);
 int zmalloc_decrease_used_memory_external(size_t size);
 void zmalloc_set_oom_handler(void (*oom_handler)(size_t));
 size_t zmalloc_get_rss(void);
+void zmalloc_refresh_allocator_stats(void);
 int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy);
 void set_jemalloc_bg_thread(int enable);
 int zmalloc_purge(void);

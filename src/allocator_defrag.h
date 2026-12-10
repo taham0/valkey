@@ -17,7 +17,10 @@
 int allocatorDefragInit(void);
 void allocatorDefragFree(void *ptr, size_t size);
 __attribute__((malloc)) void *allocatorDefragAlloc(size_t size);
-unsigned long allocatorDefragGetFragSmallbins(void);
+struct jemallocBinUsageData;
+unsigned long allocatorDefragGetFragSmallbins(struct jemallocBinUsageData *usage);
+size_t allocatorDefragBinUsageSize(void);
+void allocatorDefragSetBinUsage(const struct jemallocBinUsageData *usage);
 int allocatorShouldDefrag(void *ptr);
 float getAllocatorFragmentation(size_t *out_frag_bytes);
 
