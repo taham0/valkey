@@ -93,8 +93,8 @@ void allocatorStatsStart(void) {
     stats_thread_running = true;
 }
 
-/* Copy the latest sample into 'stats', and its bin usage into the table active defrag reads.
- * A forked child has no stats thread, so there it returns the copy taken before the fork.
+/* Copy the latest totals into 'stats', and the latest small bin usage into je_usage_info.
+ * A forked child has no stats thread, so there 'stats' gets the totals from before the fork.
  * Callers hold the GIL. */
 void allocatorStatsGet(allocatorStats *stats) {
     if (!server.crashed && stats_thread_running && !server.in_fork_child) {

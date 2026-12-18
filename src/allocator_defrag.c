@@ -124,7 +124,7 @@ typedef struct jemallocBinUsageData {
 } jemallocBinUsageData;
 
 
-static int defrag_supported = 0;
+static bool allocator_defrag_initialized = false;
 /* Control block holding information about bins and query helper -
  * this structure is initialized once when calling allocatorDefragInit. It does not change afterwards*/
 static jemallocCB je_cb = {0, NULL, {{0}, 0}};
@@ -238,7 +238,7 @@ static inline int binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned b
  * 1. Check if defragmentation is supported by the current jemalloc version.
  * 2. Retrieve the arena bin configuration information using the `je_mallctlbymib` function.
  * 3. Initialize the `usage_latest` structure with the bin usage statistics and configuration data.
- * 4. Set the `defrag_supported` flag to indicate that defragmentation is enabled.
+ * 4. Set the `allocator_defrag_initialized` flag to indicate that defragmentation is enabled.
  *
  * Note: This function must be called before using any other defragmentation-related functionality.
  * It should be called during the initialization phase of the code that uses the
@@ -251,7 +251,7 @@ int allocatorDefragInit(void) {
     int je_res;
 
     /* the init should be called only once, fail if unexpected call */
-    assert(!defrag_supported);
+    assert(!allocator_defrag_initialized);
 
     /* Get the mib of the per memory pointers query command that is used during defrag scan over memory */
     if (jeQueryKeyInit("experimental.utilization.batch_query", &je_cb.util_batch_query) != 0) return -1;
@@ -296,7 +296,7 @@ int allocatorDefragInit(void) {
     }
 
     /* defrag is supported mark it to enable defrag queries */
-    defrag_supported = 1;
+    allocator_defrag_initialized = true;
     return 0;
 }
 
@@ -326,12 +326,14 @@ unsigned long allocatorDefragGetFragSmallbins(jemallocBinUsageData *usage) {
 
 /* The size of the 'usage' buffer allocatorDefragGetFragSmallbins() fills. */
 size_t allocatorDefragBinUsageSize(void) {
+    assert(allocator_defrag_initialized);
     return je_cb.nbins * sizeof(jemallocBinUsageData);
 }
 
 /* Set the bin usage that allocatorShouldDefrag() reads. Main thread only. */
 void allocatorDefragSetBinUsage(const jemallocBinUsageData *usage) {
-    if (defrag_supported) memcpy(je_usage_info, usage, allocatorDefragBinUsageSize());
+    assert(allocator_defrag_initialized);
+    memcpy(je_usage_info, usage, allocatorDefragBinUsageSize());
 }
 
 /* Determines whether defragmentation should be performed on a pointer based on jemalloc information.
@@ -378,7 +380,7 @@ static inline int makeDefragDecision(jeBinInfo *bin_info, jemallocBinUsageData *
  * return - the function returns 1 if defrag should be performed, 0 otherwise.
  */
 int allocatorShouldDefrag(void *ptr) {
-    assert(defrag_supported);
+    assert(allocator_defrag_initialized);
     size_t out[BATCH_QUERY_ARGS_OUT];
     size_t out_sz = sizeof(out);
     size_t in_sz = sizeof(ptr);

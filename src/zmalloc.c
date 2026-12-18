@@ -814,13 +814,13 @@ void zmalloc_refresh_allocator_stats(void) {
     /* Look up the "epoch" key once. The first call runs on the main thread at start-up,
      * before the allocator stats thread exists. */
     static size_t mib[1], miblen = 0;
+    if (!miblen) {
+        miblen = 1; /* The size of the mib array. */
+        assert(!je_mallctlnametomib("epoch", mib, &miblen));
+    }
+
     uint64_t epoch = 1;
     size_t sz = sizeof(epoch);
-    if (!miblen) {
-        size_t len = 1;
-        assert(!je_mallctlnametomib("epoch", mib, &len));
-        miblen = len;
-    }
     je_mallctlbymib(mib, miblen, &epoch, &sz, &epoch, sz);
 }
 
