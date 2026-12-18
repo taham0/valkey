@@ -1549,7 +1549,7 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
  * Returns when that sample was taken. */
 monotime sampleAllocatorStats(void) {
     allocatorStats stats;
-    allocatorStatsGet(&stats);
+    allocatorStatsGet(&stats, NULL);
     /* The fragmentation ratio it'll show is potentially more accurate
      * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
      * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
@@ -1557,7 +1557,7 @@ monotime sampleAllocatorStats(void) {
     server.cron_malloc_stats.allocator_active = stats.active;
     server.cron_malloc_stats.allocator_resident = stats.resident;
     server.cron_malloc_stats.allocator_muzzy = stats.muzzy;
-    server.cron_malloc_stats.allocator_frag_smallbins_bytes = stats.frag_smallbins_bytes;
+    server.cron_malloc_stats.allocator_frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
     /* in case the allocator isn't providing these stats, fake them so that
      * fragmentation info still shows some (inaccurate metrics) */
     if (!server.cron_malloc_stats.allocator_resident) {

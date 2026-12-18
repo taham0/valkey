@@ -809,22 +809,7 @@ size_t zmalloc_get_rss(void) {
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
 
-/* Update the statistics cached by mallctl. This merges the stats of every arena. */
-void zmalloc_refresh_allocator_stats(void) {
-    /* Look up the "epoch" key once. The first call runs on the main thread at start-up,
-     * before the allocator stats thread exists. */
-    static size_t mib[1], miblen = 0;
-    if (!miblen) {
-        miblen = 1; /* The size of the mib array. */
-        assert(!je_mallctlnametomib("epoch", mib, &miblen));
-    }
-
-    uint64_t epoch = 1;
-    size_t sz = sizeof(epoch);
-    je_mallctlbymib(mib, miblen, &epoch, &sz, &epoch, sz);
-}
-
-/* Reads the stats from the last zmalloc_refresh_allocator_stats(). */
+/* Reads the statistics cached by mallctl. The allocator stats thread updates them. */
 int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
     size_t sz;
     *allocated = *resident = *active = 0;
@@ -867,9 +852,6 @@ void set_jemalloc_bg_thread(int enable) {
 }
 
 #else
-
-void zmalloc_refresh_allocator_stats(void) {
-}
 
 int zmalloc_get_allocator_info(size_t *allocated, size_t *active, size_t *resident, size_t *retained, size_t *muzzy) {
     *allocated = *resident = *active = 0;

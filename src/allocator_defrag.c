@@ -46,11 +46,9 @@
 #include "server.h"
 #include "serverassert.h"
 #include "allocator_defrag.h"
+#include "allocator_stats.h"
 
 #if defined(HAVE_DEFRAG) && defined(USE_JEMALLOC)
-
-#define STRINGIFY_(x) #x
-#define STRINGIFY(x) STRINGIFY_(x)
 
 #define BATCH_QUERY_ARGS_OUT 3
 #define SLAB_NFREE(out, i) out[(i) * BATCH_QUERY_ARGS_OUT]
@@ -78,27 +76,14 @@ typedef struct jeMallctlKey {
     size_t keylen; /* The length of the key array. */
 } jeMallctlKey;
 
-/* Stores MIB (Management Information Base) keys for jemalloc bin queries.
- *
- * This struct holds precomputed `jeMallctlKey` values for querying various
- * jemalloc bin-related statistics efficiently.
- */
-typedef struct jeBinInfoKeys {
-    jeMallctlKey curr_slabs;    /* Key to query the current number of slabs in the bin. */
-    jeMallctlKey nonfull_slabs; /* Key to query the number of non-full slabs in the bin. */
-    jeMallctlKey curr_regs;     /* Key to query the current number of regions in the bin. */
-} jeBinInfoKeys;
-
 /* Represents detailed information about a jemalloc bin.
  *
  * This struct provides metadata about a jemalloc bin, including the size of
- * its regions, total number of regions, and related MIB keys for efficient
- * queries.
+ * its regions and total number of regions.
  */
 typedef struct jeBinInfo {
-    size_t reg_size;         /* Size of each region in the bin. */
-    uint32_t nregs;          /* Total number of regions in the bin. */
-    jeBinInfoKeys info_keys; /* Precomputed MIB keys for querying bin statistics. */
+    size_t reg_size; /* Size of each region in the bin. */
+    uint32_t nregs;  /* Total number of regions in the bin. */
 } jeBinInfo;
 
 /* Represents the configuration for jemalloc bins.
@@ -112,24 +97,13 @@ typedef struct jemallocCB {
     jeMallctlKey util_batch_query; /* Key to query batch utilization information. */
 } jemallocCB;
 
-/* Represents the latest usage statistics for a jemalloc bin.
- *
- * This struct tracks the current usage of a bin, including the number of slabs
- * and regions, and calculates the number of full slabs from other fields.
- */
-typedef struct jemallocBinUsageData {
-    size_t curr_slabs;         /* Current number of slabs in the bin. */
-    size_t curr_nonfull_slabs; /* Current number of non-full slabs in the bin. */
-    size_t curr_regs;          /* Current number of regions in the bin. */
-} jemallocBinUsageData;
-
 
 static bool allocator_defrag_initialized = false;
 /* Control block holding information about bins and query helper -
  * this structure is initialized once when calling allocatorDefragInit. It does not change afterwards*/
 static jemallocCB je_cb = {0, NULL, {{0}, 0}};
 /* Holds the latest usage statistics for each bin. This structure is updated when calling
- * allocatorDefragSetBinUsage and later is used to make a defrag decision for a memory pointer. */
+ * allocatorDefragGetFragSmallbins and later is used to make a defrag decision for a memory pointer. */
 static jemallocBinUsageData *je_usage_info = NULL;
 
 
@@ -192,8 +166,6 @@ static inline unsigned jeSize2BinIndexLgQ3(size_t sz) {
 /* -----------------------------------------------------------------------------
  * Interface functions to get fragmentation info from jemalloc
  * -------------------------------------------------------------------------- */
-#define ARENA_TO_QUERY MALLCTL_ARENAS_ALL
-
 /* Extract key that corresponds to the given name for fast query. This should be called once for each key_name */
 static inline int jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
     key_info->keylen = sizeof(key_info->key) / sizeof(key_info->key[0]);
@@ -201,29 +173,6 @@ static inline int jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
     /* sanity check that returned value is not larger than provided */
     assert(key_info->keylen <= sizeof(key_info->key) / sizeof(key_info->key[0]));
     return res;
-}
-
-/* Query jemalloc control interface using previously extracted key (with jeQueryKeyInit) instead of name string.
- * This interface (named MIB in jemalloc) is faster as it avoids string dict lookup at run-time. */
-static inline int jeQueryCtlInterface(const jeMallctlKey *key_info, void *value) {
-    size_t sz = sizeof(size_t);
-    return je_mallctlbymib(key_info->key, key_info->keylen, value, &sz, NULL, 0);
-}
-
-static inline int binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_index) {
-    char mallctl_name[128];
-
-    /* Mib of fetch number of used regions in the bin */
-    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curregs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->curr_regs) != 0) return -1;
-    /* Mib of fetch number of current slabs in the bin */
-    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curslabs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->curr_slabs) != 0) return -1;
-    /* Mib of fetch nonfull slabs */
-    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.nonfull_slabs", bin_index);
-    if (jeQueryKeyInit(mallctl_name, &helper->nonfull_slabs) != 0) return -1;
-
-    return 0;
 }
 
 /* Initializes the defragmentation system for the jemalloc memory allocator.
@@ -256,8 +205,6 @@ int allocatorDefragInit(void) {
     /* Get the mib of the per memory pointers query command that is used during defrag scan over memory */
     if (jeQueryKeyInit("experimental.utilization.batch_query", &je_cb.util_batch_query) != 0) return -1;
 
-    zmalloc_refresh_allocator_stats();
-
     /* get quantum for verification only, current code assumes lg-quantum should be 3 */
     size_t jemalloc_quantum;
     sz = sizeof(jemalloc_quantum);
@@ -287,10 +234,6 @@ int allocatorDefragInit(void) {
         je_res = je_mallctl(mallctl_name, &bin_info->nregs, &sz, NULL, 0);
         assert(je_res == 0);
 
-        /* init bin specific fast query keys */
-        je_res = binQueryHelperInitialization(&bin_info->info_keys, j);
-        assert(je_res == 0);
-
         /* verify the reverse map of reg_size to bin index */
         assert(jeSize2BinIndexLgQ3(bin_info->reg_size) == j);
     }
@@ -301,39 +244,17 @@ int allocatorDefragInit(void) {
 }
 
 /* Total size of consumed memory in unused regs in small bins (AKA external fragmentation).
- * It reads the usage of every bin from the last epoch refresh into 'usage' (je_cb.nbins entries).
+ * The function copies the bin usage of the latest allocator stats sample into je_usage_info,
+ * and returns the fragmentation of that sample. Callers hold the GIL, because
+ * allocatorShouldDefrag() reads je_usage_info without a lock.
  *
  * return total fragmentation bytes
  */
-unsigned long allocatorDefragGetFragSmallbins(jemallocBinUsageData *usage) {
-    unsigned long frag = 0;
-    for (unsigned j = 0; j < je_cb.nbins; j++) {
-        jeBinInfo *bin_info = &je_cb.bin_info[j];
-        jemallocBinUsageData *bin_usage = &usage[j];
-
-        /* Number of current slabs in the bin */
-        jeQueryCtlInterface(&bin_info->info_keys.curr_regs, &bin_usage->curr_regs);
-        /* Number of current slabs in the bin */
-        jeQueryCtlInterface(&bin_info->info_keys.curr_slabs, &bin_usage->curr_slabs);
-        /* Number of non full slabs in the bin */
-        jeQueryCtlInterface(&bin_info->info_keys.nonfull_slabs, &bin_usage->curr_nonfull_slabs);
-
-        /* Calculate the fragmentation bytes for the current bin and add it to the total. */
-        frag += ((bin_info->nregs * bin_usage->curr_slabs) - bin_usage->curr_regs) * bin_info->reg_size;
-    }
-    return frag;
-}
-
-/* The size of the 'usage' buffer allocatorDefragGetFragSmallbins() fills. */
-size_t allocatorDefragBinUsageSize(void) {
+unsigned long allocatorDefragGetFragSmallbins(void) {
     assert(allocator_defrag_initialized);
-    return je_cb.nbins * sizeof(jemallocBinUsageData);
-}
-
-/* Set the bin usage that allocatorShouldDefrag() reads. Main thread only. */
-void allocatorDefragSetBinUsage(const jemallocBinUsageData *usage) {
-    assert(allocator_defrag_initialized);
-    memcpy(je_usage_info, usage, allocatorDefragBinUsageSize());
+    allocatorStats stats;
+    allocatorStatsGet(&stats, je_usage_info);
+    return stats.frag_smallbins_bytes;
 }
 
 /* Determines whether defragmentation should be performed on a pointer based on jemalloc information.
@@ -448,15 +369,8 @@ __attribute__((malloc)) void *allocatorDefragAlloc(size_t size) {
     return zmalloc(size);
     return NULL;
 }
-unsigned long allocatorDefragGetFragSmallbins(struct jemallocBinUsageData *usage) {
-    UNUSED(usage);
+unsigned long allocatorDefragGetFragSmallbins(void) {
     return 0;
-}
-size_t allocatorDefragBinUsageSize(void) {
-    return 0;
-}
-void allocatorDefragSetBinUsage(const struct jemallocBinUsageData *usage) {
-    UNUSED(usage);
 }
 
 int allocatorShouldDefrag(void *ptr) {
@@ -481,15 +395,8 @@ __attribute__((malloc)) void *allocatorDefragAlloc(size_t size) {
     UNUSED(size);
     return NULL;
 }
-unsigned long allocatorDefragGetFragSmallbins(struct jemallocBinUsageData *usage) {
-    UNUSED(usage);
+unsigned long allocatorDefragGetFragSmallbins(void) {
     return 0;
-}
-size_t allocatorDefragBinUsageSize(void) {
-    return 0;
-}
-void allocatorDefragSetBinUsage(const struct jemallocBinUsageData *usage) {
-    UNUSED(usage);
 }
 
 int allocatorShouldDefrag(void *ptr) {
