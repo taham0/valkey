@@ -7,7 +7,7 @@
  * A sample holds:
  * - when it was taken
  * - the memory totals, such as the allocated, active and resident bytes
- * - the slab and region counts of each small bin
+ * - the slab and region counts of each small bin, in builds with active defrag
  *
  * With other allocators there is no thread, and the stats are zero.
  */
@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include "monotonic.h"
 
-/* One sample of the allocator stats. */
+/* One sample of the allocator stats, without the bin usage. */
 typedef struct {
     monotime start;              /* When the sample's refresh began. */
     size_t allocated;            /* Bytes allocated by the process (jemalloc stats.allocated). */
@@ -25,11 +25,23 @@ typedef struct {
     size_t frag_smallbins_bytes; /* Bytes in unused regions of small bin slabs (external fragmentation). */
 } allocatorStats;
 
+/* Represents the latest usage statistics for a jemalloc bin.
+ *
+ * This struct tracks the current usage of a bin, including the number of slabs
+ * and regions, and calculates the number of full slabs from other fields.
+ */
+typedef struct jemallocBinUsageData {
+    size_t curr_slabs;         /* Current number of slabs in the bin. */
+    size_t curr_nonfull_slabs; /* Current number of non-full slabs in the bin. */
+    size_t curr_regs;          /* Current number of regions in the bin. */
+} jemallocBinUsageData;
+
 /* Start the stats thread. Call once at start-up, after allocatorDefragInit(). */
 void allocatorStatsStart(void);
 
-/* Copy the latest totals into 'stats', and the latest small bin usage into je_usage_info.
- * Callers hold the GIL. */
-void allocatorStatsGet(allocatorStats *stats);
+/* Copy the latest sample: the totals into 'stats', and the usage of each small bin into
+ * 'bin_usage', an array with one entry per small bin (jemalloc's arenas.nbins). Either can be
+ * NULL. Both are copied from the same sample. Callers hold the GIL. */
+void allocatorStatsGet(allocatorStats *stats, jemallocBinUsageData *bin_usage);
 
 #endif /* __ALLOCATOR_STATS_H */

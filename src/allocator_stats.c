@@ -20,14 +20,141 @@
 
 typedef struct allocatorStatsSample {
     allocatorStats stats;
-    struct jemallocBinUsageData *bins; /* The bin usage active defrag reads. */
+    jemallocBinUsageData *bins; /* The usage of each small bin. */
 } allocatorStatsSample;
 
-static bool stats_thread_running; /* Main thread only. */
+static bool stats_thread_running; /* False before allocatorStatsStart() and in a forked child. */
 static pthread_mutex_t stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 static allocatorStatsSample *stats_latest; /* Last published sample. */
 static allocatorStatsSample *stats_next;   /* Space for the next sample. */
-static allocatorStats stats_copy;          /* The last copy of stats_latest. Main thread only. */
+static unsigned stats_nbins;               /* Small bins in a sample. 0 in builds without active defrag. */
+
+/* Update the statistics cached by mallctl. This merges the stats of every arena. */
+static void allocatorStatsRefresh(void) {
+    /* Look up the "epoch" key once. The first call runs on the main thread at start-up,
+     * before the allocator stats thread exists. */
+    static size_t mib[1], miblen = 0;
+    if (!miblen) {
+        miblen = 1; /* The size of the mib array. */
+        serverAssert(!je_mallctlnametomib("epoch", mib, &miblen));
+    }
+
+    uint64_t epoch = 1;
+    size_t sz = sizeof(epoch);
+    je_mallctlbymib(mib, miblen, &epoch, &sz, &epoch, sz);
+}
+
+/* Read the memory totals from the last stats refresh into 'stats'. */
+static void sampleAllocatorTotals(allocatorStats *stats) {
+    size_t sz = sizeof(size_t);
+    stats->allocated = stats->resident = stats->active = 0;
+    /* Unlike RSS, this does not include RSS from shared libraries and other non
+     * heap mappings. */
+    je_mallctl("stats.resident", &stats->resident, &sz, NULL, 0);
+    /* Unlike resident, this doesn't not include the pages jemalloc reserves
+     * for re-use (purge will clean that). */
+    je_mallctl("stats.active", &stats->active, &sz, NULL, 0);
+    /* Unlike zmalloc_used_memory, this matches the stats.resident by taking
+     * into account all allocations done by this process (not only zmalloc). */
+    je_mallctl("stats.allocated", &stats->allocated, &sz, NULL, 0);
+
+    /* Muzzy represents memory released with `madvised(..., MADV_FREE)`.
+     * These pages will show as RSS for the process, until the OS decides to re-use them. */
+    size_t pmuzzy, page;
+    serverAssert(!je_mallctl("stats.arenas." STRINGIFY(MALLCTL_ARENAS_ALL) ".pmuzzy", &pmuzzy, &sz, NULL, 0));
+    serverAssert(!je_mallctl("arenas.page", &page, &sz, NULL, 0));
+    stats->muzzy = pmuzzy * page;
+}
+
+#define ARENA_TO_QUERY MALLCTL_ARENAS_ALL
+
+/* A precomputed key for querying a jemalloc statistic. je_mallctlbymib() with the key avoids
+ * the name lookup that je_mallctl() does on every call. */
+typedef struct jeMallctlKey {
+    size_t key[6]; /* The precomputed key used to query jemalloc statistics. */
+    size_t keylen; /* The length of the key array. */
+} jeMallctlKey;
+
+/* Stores MIB (Management Information Base) keys for jemalloc bin queries.
+ *
+ * This struct holds precomputed `jeMallctlKey` values for querying various
+ * jemalloc bin-related statistics efficiently.
+ */
+typedef struct jeBinInfoKeys {
+    jeMallctlKey curr_slabs;    /* Key to query the current number of slabs in the bin. */
+    jeMallctlKey nonfull_slabs; /* Key to query the number of non-full slabs in the bin. */
+    jeMallctlKey curr_regs;     /* Key to query the current number of regions in the bin. */
+} jeBinInfoKeys;
+
+static const jeBinInfo *stats_bin_info; /* The region size and regions per slab of each small bin. */
+static jeBinInfoKeys *stats_bin_keys;   /* The query keys of each small bin. */
+
+/* Extract key that corresponds to the given name for fast query. This should be called once for each key_name */
+static inline int jeQueryKeyInit(const char *key_name, jeMallctlKey *key_info) {
+    key_info->keylen = sizeof(key_info->key) / sizeof(key_info->key[0]);
+    int res = je_mallctlnametomib(key_name, key_info->key, &key_info->keylen);
+    /* sanity check that returned value is not larger than provided */
+    serverAssert(key_info->keylen <= sizeof(key_info->key) / sizeof(key_info->key[0]));
+    return res;
+}
+
+/* Query jemalloc control interface using previously extracted key (with jeQueryKeyInit) instead of name string.
+ * This interface (named MIB in jemalloc) is faster as it avoids string dict lookup at run-time. */
+static inline int jeQueryCtlInterface(const jeMallctlKey *key_info, void *value) {
+    size_t sz = sizeof(size_t);
+    return je_mallctlbymib(key_info->key, key_info->keylen, value, &sz, NULL, 0);
+}
+
+static inline int binQueryHelperInitialization(jeBinInfoKeys *helper, unsigned bin_index) {
+    char mallctl_name[128];
+
+    /* Mib of fetch number of used regions in the bin */
+    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curregs", bin_index);
+    if (jeQueryKeyInit(mallctl_name, &helper->curr_regs) != 0) return -1;
+    /* Mib of fetch number of current slabs in the bin */
+    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.curslabs", bin_index);
+    if (jeQueryKeyInit(mallctl_name, &helper->curr_slabs) != 0) return -1;
+    /* Mib of fetch nonfull slabs */
+    snprintf(mallctl_name, sizeof(mallctl_name), "stats.arenas." STRINGIFY(ARENA_TO_QUERY) ".bins.%d.nonfull_slabs", bin_index);
+    if (jeQueryKeyInit(mallctl_name, &helper->nonfull_slabs) != 0) return -1;
+
+    return 0;
+}
+
+/* Get the small bins from allocator_defrag, and look up the query keys of each bin. */
+static void initBinSampling(void) {
+    stats_bin_info = allocatorDefragGetBinInfo(&stats_nbins);
+    stats_bin_keys = zcalloc_num(stats_nbins, sizeof(jeBinInfoKeys));
+    for (unsigned j = 0; j < stats_nbins; j++) {
+        /* init bin specific fast query keys */
+        int je_res = binQueryHelperInitialization(&stats_bin_keys[j], j);
+        serverAssert(je_res == 0);
+    }
+}
+
+/* Read the usage of each small bin from the last stats refresh into 'usage'.
+ *
+ * return total size of consumed memory in unused regs in small bins (AKA external fragmentation).
+ */
+static unsigned long sampleBinUsage(jemallocBinUsageData *usage) {
+    unsigned long frag = 0;
+    for (unsigned j = 0; j < stats_nbins; j++) {
+        const jeBinInfo *bin_info = &stats_bin_info[j];
+        jeBinInfoKeys *info_keys = &stats_bin_keys[j];
+        jemallocBinUsageData *bin_usage = &usage[j];
+
+        /* Number of current slabs in the bin */
+        jeQueryCtlInterface(&info_keys->curr_regs, &bin_usage->curr_regs);
+        /* Number of current slabs in the bin */
+        jeQueryCtlInterface(&info_keys->curr_slabs, &bin_usage->curr_slabs);
+        /* Number of non full slabs in the bin */
+        jeQueryCtlInterface(&info_keys->nonfull_slabs, &bin_usage->curr_nonfull_slabs);
+
+        /* Calculate the fragmentation bytes for the current bin and add it to the total. */
+        frag += ((bin_info->nregs * bin_usage->curr_slabs) - bin_usage->curr_regs) * bin_info->reg_size;
+    }
+    return frag;
+}
 
 static void allocatorStatsPostforkChild(void) {
     stats_thread_running = false;
@@ -35,7 +162,7 @@ static void allocatorStatsPostforkChild(void) {
 
 static allocatorStatsSample *createStatsSample(void) {
     allocatorStatsSample *sample = zcalloc(sizeof(*sample));
-    sample->bins = zcalloc(allocatorDefragBinUsageSize());
+    sample->bins = zcalloc(stats_nbins * sizeof(jemallocBinUsageData));
     return sample;
 }
 
@@ -43,9 +170,9 @@ static allocatorStatsSample *createStatsSample(void) {
 static void takeStatsSample(allocatorStatsSample *sample) {
     allocatorStats *stats = &sample->stats;
     stats->start = getMonotonicUs();
-    zmalloc_refresh_allocator_stats();
-    zmalloc_get_allocator_info(&stats->allocated, &stats->active, &stats->resident, NULL, &stats->muzzy);
-    stats->frag_smallbins_bytes = allocatorDefragGetFragSmallbins(sample->bins);
+    allocatorStatsRefresh();
+    sampleAllocatorTotals(stats);
+    stats->frag_smallbins_bytes = sampleBinUsage(sample->bins);
 }
 
 static void *allocatorStatsThreadMain(void *arg) {
@@ -78,6 +205,7 @@ static void *allocatorStatsThreadMain(void *arg) {
 
 /* Start the stats thread. Call it after allocatorDefragInit(), which sizes the bin usage. */
 void allocatorStatsStart(void) {
+    initBinSampling();
     stats_latest = createStatsSample();
     stats_next = createStatsSample();
     /* Take the first sample here, so that there is always one to copy. */
@@ -99,17 +227,22 @@ void allocatorStatsStart(void) {
     stats_thread_running = true;
 }
 
-/* Copy the latest totals into 'stats', and the latest small bin usage into je_usage_info.
- * A forked child has no stats thread, so there 'stats' gets the totals from before the fork.
+/* Copy the latest sample: the totals into 'stats', and the usage of each small bin into
+ * 'bin_usage'. Either can be NULL. Both are copied under the lock, so they come from the
+ * same sample, and the stats thread can't refill that sample during the copy.
+ * A forked child has no stats thread, so there 'stats' gets the totals from before the fork
+ * and 'bin_usage' is left unchanged.
  * Callers hold the GIL. */
-void allocatorStatsGet(allocatorStats *stats) {
-    if (!server.crashed && stats_thread_running && !server.in_fork_child) {
+void allocatorStatsGet(allocatorStats *stats, jemallocBinUsageData *bin_usage) {
+    if (!server.crashed && stats_thread_running) {
         pthread_mutex_lock(&stats_mutex);
-        stats_copy = stats_latest->stats;
-        allocatorDefragSetBinUsage(stats_latest->bins);
+        if (stats) *stats = stats_latest->stats;
+        if (bin_usage) memcpy(bin_usage, stats_latest->bins, stats_nbins * sizeof(jemallocBinUsageData));
         pthread_mutex_unlock(&stats_mutex);
+    } else if (stats) {
+        /* Without the lock: before allocatorStatsStart(), in a forked child, or in a crash report. */
+        *stats = stats_latest ? stats_latest->stats : (allocatorStats){0};
     }
-    *stats = stats_copy;
 }
 
 #else
@@ -118,7 +251,9 @@ void allocatorStatsStart(void) {
 }
 
 /* Other allocators don't report these stats. */
-void allocatorStatsGet(allocatorStats *stats) {
+void allocatorStatsGet(allocatorStats *stats, jemallocBinUsageData *bin_usage) {
+    UNUSED(bin_usage);
+    if (!stats) return;
     memset(stats, 0, sizeof(*stats));
     stats->start = getMonotonicUs();
 }
