@@ -58,6 +58,7 @@
 #include "throttle_repl.h"
 #include "util.h"
 #include "forkless.h"
+#include "allocator_stats.h"
 
 #include "eval.h"
 #include "bgiteration.h"
@@ -1544,16 +1545,22 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
     *total_memory += mem_info.used_memory;
 }
 
-/* Sample the allocator stats into server.cron_malloc_stats. With jemalloc this merges the
- * stats of every arena, so it is slow when many threads have their own arena. */
+/* Copy the allocator stats thread's latest sample into server.cron_malloc_stats. */
 void sampleAllocatorStats(void) {
+    allocatorStats stats;
+    allocatorStatsGet(&stats, NULL);
+    server.cron_malloc_stats.collection_time = stats.start;
     /* The fragmentation ratio it'll show is potentially more accurate
      * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
      * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
-    zmalloc_get_allocator_info(
-        &server.cron_malloc_stats.allocator_allocated, &server.cron_malloc_stats.allocator_active,
-        &server.cron_malloc_stats.allocator_resident, NULL, &server.cron_malloc_stats.allocator_muzzy);
-    server.cron_malloc_stats.allocator_frag_smallbins_bytes = allocatorDefragGetFragSmallbins();
+    server.cron_malloc_stats.allocator_allocated = stats.allocated;
+    server.cron_malloc_stats.allocator_active = stats.active;
+    server.cron_malloc_stats.allocator_resident = stats.resident;
+    server.cron_malloc_stats.allocator_muzzy = stats.muzzy;
+    server.cron_malloc_stats.allocator_frag_smallbins_bytes = stats.frag_smallbins_bytes;
+    /* Update je_usage_info. The return value isn't used, because stats.frag_smallbins_bytes
+     * comes from the same sample as the totals. */
+    allocatorDefragGetFragSmallbins();
     /* in case the allocator isn't providing these stats, fake them so that
      * fragmentation info still shows some (inaccurate metrics) */
     if (!server.cron_malloc_stats.allocator_resident) {
@@ -3457,6 +3464,7 @@ void initListeners(void) {
  * see: https://sourceware.org/bugzilla/show_bug.cgi?id=19329 */
 void InitServerLast(void) {
     bioInit();
+    allocatorStatsStart();
     initIOThreads(1);
     set_jemalloc_bg_thread(server.jemalloc_bg_thread);
 
