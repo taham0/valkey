@@ -1545,11 +1545,11 @@ static void sumEngineUsedMemory(scriptingEngine *engine, void *context) {
     *total_memory += mem_info.used_memory;
 }
 
-/* Copy the allocator stats thread's latest sample into server.cron_malloc_stats.
- * Returns when that sample was taken. */
-monotime sampleAllocatorStats(void) {
+/* Copy the allocator stats thread's latest sample into server.cron_malloc_stats. */
+void sampleAllocatorStats(void) {
     allocatorStats stats;
     allocatorStatsGet(&stats, NULL);
+    server.cron_malloc_stats.collection_time = stats.start;
     /* The fragmentation ratio it'll show is potentially more accurate
      * it excludes other RSS pages such as: shared libraries, LUA and other non-zmalloc
      * allocations, and allocator reserved pages that can be pursed (all not actual frag) */
@@ -1575,7 +1575,6 @@ monotime sampleAllocatorStats(void) {
         server.cron_malloc_stats.allocator_active = server.cron_malloc_stats.allocator_resident;
     if (!server.cron_malloc_stats.allocator_allocated)
         server.cron_malloc_stats.allocator_allocated = server.cron_malloc_stats.zmalloc_used;
-    return stats.start;
 }
 
 /* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
